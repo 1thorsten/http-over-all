@@ -27,7 +27,12 @@ function shutdown {
 
     if [ "$IS_NO_HTTP" = false ]; then
       echo "$(date +'%T'): (shutdown) stop http server"
-      service nginx stop
+      if [ "$HTTP_SERVER_START" = "light" ]; then
+        echo pkill -f 'doclig -action serve'
+        pkill -f 'doclig -action serve'
+      else
+        service nginx stop
+      fi
     fi
 }
 

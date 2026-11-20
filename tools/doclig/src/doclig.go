@@ -4,6 +4,7 @@ import (
 	"doclig/src/action"
 	_ "embed"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 )
@@ -21,12 +22,22 @@ func main() {
 	if *args.Action == "pull" {
 		action.PullImage(args.Image, args.User, args.Password)
 	} else if *args.Action == "copy" {
-		action.CopyContents(args.Image, args.SourcePaths, args.DestinationPath, args.OutFormat)
+		// action.CopyContents(args.Image, args.SourcePaths, args.DestinationPath, args.OutFormat)
+		exitOnError(action.CopyContents(args.Image, args.SourcePaths, args.DestinationPath, args.OutFormat))
 	} else if *args.Action == "check-image" {
 		action.CheckImage(args.Image)
+	} else if *args.Action == "ls" {
+		exitOnError(action.ListFiles(args.Image, args.Dir, args.Depth))
 	} else if *args.Action == "prune" {
 		action.PruneImages()
 	} else if *args.Action == "serve" {
 		action.Serve(args.ListenAddr)
+	}
+}
+
+func exitOnError(err error) {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
 	}
 }

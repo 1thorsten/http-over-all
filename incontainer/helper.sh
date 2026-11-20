@@ -784,12 +784,10 @@ function sync_files_from_docker_container() {
     # copying files from container
     local tmp_dir=$(mktemp -d -t docker-copy-XXXXXXXXXXXX)
     # handle excludes
-    local exclude_list=""
-    local tmp_exclude_file=""
+    local tmp_exclude_file=$(mktemp /tmp/docker-copy-excludes.XXXXXX)
+    local exclude_list="--exclude-from=$tmp_exclude_file"
     if [ "$EXCLUDES" != "nil" ]; then
-      echo "$METHOD: path excludes: $EXCLUDES (after copying data from container -> via rsync)"
-      tmp_exclude_file=$(mktemp /tmp/docker-copy-excludes.XXXXXX)
-      exclude_list="--exclude-from=$tmp_exclude_file"
+      echo "path excludes: $EXCLUDES (after copying data from container -> via rsync)"
       for excl in ${EXCLUDES//,/ }; do
         echo "- $excl" >> "$tmp_exclude_file"
       done
@@ -817,9 +815,7 @@ function sync_files_from_docker_container() {
           rsync -rtu --dry-run --info=name --ignore-errors $exclude_list "${tmp_dir}"/ "${DOCKER_MOUNT}" | grep -v '/$'
         fi
         echo "start rsync at $(date +'%T')"
-        # shellcheck disable=SC2086
-        # rsync -rtu --links --delete --ignore-errors --stats --human-readable $exclude_list "${tmp_dir}"/ "${DOCKER_MOUNT}"
-        rsync_with_logging "$RESOURCE_NAME" "${tmp_dir}"/ "${DOCKER_MOUNT}"
+        rsync_with_logging "$RESOURCE_NAME" "${tmp_dir}"/ "${DOCKER_MOUNT}" $exclude_list
       fi
     fi
     if [ "$tmp_exclude_file" != "" ]; then rm -f "$tmp_exclude_file"; fi
@@ -830,13 +826,14 @@ rsync_with_logging() {
     local project_name=$1
     local source_dir=$2
     local target_dir=$3
+    local exclude_list=$4
     local output_file="/tmp/rsync_${project_name}.out"
 
     # Temporary file to store the current rsync output
     local temp_output=$(mktemp)
 
     # Run rsync command and save the output in the temporary file
-    rsync -rtu --links --delete --ignore-errors --stats --human-readable "$source_dir" "$target_dir" > "$temp_output"
+    rsync -rtu --links --delete --ignore-errors --stats --human-readable "$exclude_list" "$source_dir" "$target_dir" > "$temp_output"
 
     # Check if the output file exists
     if [[ ! -f "$output_file" ]]; then

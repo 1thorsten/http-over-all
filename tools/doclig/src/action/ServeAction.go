@@ -1,127 +1,144 @@
 package action
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strconv"
+	"sync"
+	"syscall"
 	"time"
 )
 
-var (
-	forceUpdateLock int64 = 16
-	lastUpdate      time.Time
-	updateIsRunning = false
+const (
+	updateTimeout = 10 * time.Minute
+	docRoot       = "/var/www/html"
 )
 
-func runCommand() ([]byte, error) {
-	out, err := exec.Command("/bin/sh", "-c", "sudo /scripts/force-update.sh").CombinedOutput()
-
-	if err != nil {
-		log.Printf("cmd.Run() failed with %s\n", err)
-		return nil, err
-	}
-
-	return out, nil
+type updateCall struct {
+	done chan struct{} // wird nach Abschluss geschlossen
+	out  []byte
+	err  error
 }
 
-func funcForceUpdate(w http.ResponseWriter, r *http.Request) {
-	// Monitor connection cancellation using the request context
-	ctx := r.Context()
+type updater struct {
+	mu         sync.Mutex
+	lockSec    int64
+	lastUpdate time.Time
+	running    *updateCall
+	newCmd     func(ctx context.Context) *exec.Cmd
+}
 
-	// If an update is already running, wait for it to finish
-	if updateIsRunning {
-		log.Printf("- %v - %v - An update is already running, waiting for completion...\n", r.RemoteAddr, r.RequestURI)
+func sudoUpdateCmd(ctx context.Context) *exec.Cmd {
+	return exec.CommandContext(ctx, "sudo", "/scripts/force-update.sh")
+}
 
-		// Wait until updateIsRunning is set to false
-		for updateIsRunning {
-			select {
-			case <-ctx.Done(): // If the client cancels the request while waiting
-				log.Printf("- %v - %v - Client canceled the connection\n", r.RemoteAddr, r.RequestURI)
-				http.Error(w, "Client canceled the connection", http.StatusRequestTimeout)
+func (u *updater) run(c *updateCall) {
+	ctx, cancel := context.WithTimeout(context.Background(), updateTimeout)
+	defer cancel()
+
+	cmd := u.newCmd(ctx)
+	cmd.WaitDelay = 5 * time.Second
+	c.out, c.err = cmd.CombinedOutput()
+	if c.err != nil {
+		log.Printf("force-update failed: %v", c.err)
+	}
+
+	u.mu.Lock()
+	u.lastUpdate = time.Now()
+	u.running = nil
+	u.mu.Unlock()
+
+	close(c.done)
+}
+
+func (u *updater) handle(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+
+	u.mu.Lock()
+	c := u.running
+	owner := false
+
+	if c == nil {
+		if !u.lastUpdate.IsZero() {
+			diff := int64(time.Since(u.lastUpdate).Seconds())
+			if diff <= u.lockSec {
+				u.mu.Unlock()
+				msg := fmt.Sprintf("avoid executing force-update.sh (previous call was %d second(s) ago; lock_sec: %d)", diff, u.lockSec)
+				log.Println(msg)
+				_, _ = w.Write([]byte(msg))
 				return
-			default:
-				// Sleep for 200 milliseconds to avoid busy-waiting
-				time.Sleep(200 * time.Millisecond)
 			}
 		}
-
-		// Once the update finishes, respond with success
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("force-update completed"))
-		return
+		c = &updateCall{done: make(chan struct{})}
+		u.running = c
+		owner = true
+		go u.run(c) // läuft entkoppelt vom Request weiter
+	} else {
+		log.Printf("- %v - %v - update already running, waiting...", r.RemoteAddr, r.RequestURI)
 	}
-	updateIsRunning = true
-	start := time.Now()
-	if !lastUpdate.IsZero() {
-		diffInSeconds := int64(start.Sub(lastUpdate).Seconds())
-		// 16 - 11 = 4
-		if forceUpdateLock-diffInSeconds >= 0 {
-			w.WriteHeader(http.StatusOK)
-			msg := fmt.Sprintf("avoid executing force-update.sh (previous call was %d second(s) ago; lock_sec: %d)",
-				diffInSeconds, forceUpdateLock)
-			log.Println(msg)
-			_, _ = w.Write([]byte(msg))
-			updateIsRunning = false
-			return
-		}
-	}
-
-	// Start the process asynchronously and monitor for client cancellation
-	outputChan := make(chan []byte)
-	errChan := make(chan error)
-
-	go func() {
-		// Execute the command and send the result to channels
-		output, err := runCommand()
-		lastUpdate = time.Now()
-		if err != nil {
-			errChan <- err
-		} else {
-			outputChan <- output
-		}
-	}()
+	u.mu.Unlock()
 
 	select {
-	case <-ctx.Done(): // If the client cancels the connection
-		updateIsRunning = false
-		log.Printf("- %v - %v (%s) Client canceled the connection after.\n", r.RemoteAddr, r.RequestURI, time.Since(start))
+	case <-r.Context().Done():
+		log.Printf("- %v - %v - client canceled after %s", r.RemoteAddr, r.RequestURI, time.Since(start))
 		http.Error(w, "Client canceled the connection", http.StatusRequestTimeout)
-	case output := <-outputChan: // If the command completes successfully
-		updateIsRunning = false
-		if _, err := w.Write(output); err != nil {
-			log.Println("Error writing response: ", err)
-			return
-		}
-		log.Printf("- %v - %v (%s)\n", r.RemoteAddr, r.RequestURI, time.Since(start))
-	case err := <-errChan: // If there is an error running the command
-		updateIsRunning = false
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte("500 - Could not run /force-update -> " + err.Error()))
+		return
+	case <-c.done:
 	}
+
+	if c.err != nil {
+		http.Error(w, "500 - Could not run /force-update -> "+c.err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if owner {
+		_, _ = w.Write(c.out)
+	} else {
+		_, _ = w.Write([]byte("force-update completed"))
+	}
+	log.Printf("- %v - %v (%s)", r.RemoteAddr, r.RequestURI, time.Since(start))
 }
 
 func Serve(addr *string) {
-	envVar, ok := os.LookupEnv("FORCE_UPDATE_LOCK")
-	if ok {
-		parsedNum, err := strconv.ParseInt(envVar, 10, 64)
-		if err != nil {
-			log.Printf("could not convert FORCE_UPDATE_LOCK (val: %s), so take default -> %d", envVar, forceUpdateLock)
+	u := &updater{lockSec: 16, newCmd: sudoUpdateCmd}
+
+	if v, ok := os.LookupEnv("FORCE_UPDATE_LOCK"); ok {
+		if n, err := strconv.ParseInt(v, 10, 64); err != nil {
+			log.Printf("could not convert FORCE_UPDATE_LOCK (val: %s), so take default -> %d", v, u.lockSec)
 		} else {
-			forceUpdateLock = parsedNum
+			u.lockSec = n
 		}
 	}
-	http.HandleFunc("/force-update", funcForceUpdate)
-	http.HandleFunc("/force-update/", funcForceUpdate)
 
-	fs := http.FileServer(http.Dir("/var/www/html"))
-	http.Handle("/", fs)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/force-update", u.handle)
+	mux.HandleFunc("/force-update/", u.handle)
+	mux.Handle("/", http.FileServer(http.Dir(docRoot)))
+
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		<-ctx.Done()
+		shCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shCtx)
+	}()
 
 	log.Printf("doclig is listening on %s for http-requests", *addr)
-	err := http.ListenAndServe(*addr, nil)
-	if err != nil {
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
 }
