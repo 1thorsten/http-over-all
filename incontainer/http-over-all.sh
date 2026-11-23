@@ -17,13 +17,13 @@ echo "$_ENV" | grep "^TZ" | awk -F '=' '{printf "export %s=\"%s\"\n",$1,$2 }'
 
 echo "-- ENV --"
 for RES in DAV DOCKER FTP GIT LOCAL NFS PROXY SMB SSH; do
-  echo "$_ENV" | grep -vi "crypt" | grep "^${RES}_[0-9]*_" | sort -t '_' -k2 -n
+  echo "$_ENV" | grep -vi "crypt" | grep -vi "AUTH" | grep "^${RES}_[0-9]*_" | sort -t '_' -k2 -n
 done
 for RES in DAV DOCKER FTP GIT LOCAL NFS PROXY SMB SSH; do
   _ENV=$(echo "$_ENV" | grep -v "^${RES}_[0-9]*_")
 done
 echo "---------"
-echo "$_ENV" | grep -vi "crypt" | sort
+echo "$_ENV" | grep -vi "crypt" | grep -vi "AUTH" | sort
 echo "-- ENV --"
 
 mkdir -p "${DATA}"
