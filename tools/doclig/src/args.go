@@ -31,7 +31,7 @@ func HandleArgs() *Args {
 	var sourceDirs string
 	flag.StringVar(&sourceDirs, "srcPaths", "", "comma separated source directories (action: copy)")
 	args.DestinationPath = flag.String("dst", "", "destination dir (action: copy)")
-	args.OutFormat = flag.String("out-fmt", "files", "out-format [files, tar] (action: copy)")
+	args.OutFormat = flag.String("out-fmt", "files", "output format: files or tar (copy), json (check-image)")
 	flag.Parse()
 
 	if len(sourceDirs) > 0 {

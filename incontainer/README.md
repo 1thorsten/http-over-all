@@ -249,6 +249,19 @@ Options for all resources
 | PROXY_INACTIVE        | data that are not accessed during the time get removed (default: 1d)                                                                                                                   | -        |
 | TINY_INSTANCE         | configure for low requirements and low memory consumption (default: false)                                                                                                             | -        |
 | FORCE_UPDATE_LOCK     | timeout in seconds for repetitive call (default: 16)                                                                                                                                   | -        |
+
+### PHP-FPM
+
+The same environment variables override the defaults in both modes. Unset or empty variables use the defaults below.
+
+| Environment variable | Normal | `TINY_INSTANCE=true` | Description |
+|---|---|---|---|
+| `PHP_FPM_PM` | `ondemand` | `ondemand` | Process manager mode. Also accepts `dynamic` and `static`. |
+| `PHP_FPM_MAX_CHILDREN` | `8` | `2`, or `3` with `CONNECTED_URLS` | Maximum number of PHP workers. |
+| `PHP_FPM_PROCESS_IDLE_TIMEOUT` | `10s` | `5s` | Time before PHP-FPM stops an idle worker in `ondemand` mode. Units are `s`, `m`, `h`, or `d`. A number without a unit is in seconds. |
+| `PHP_FPM_MAX_REQUESTS` | `250` | `250` | Requests per worker before it is restarted. Use `0` for unlimited. |
+| `PHP_FPM_MEMORY_LIMIT` | `128M` | `32M` | PHP memory limit per request. Accepts bytes, the suffixes `K`, `M`, and `G`, or `-1` for unlimited. |
+
 # <a name="special-functions"></a>Special functions
 ## periodic jobs
 ENV: PERIODIC_JOB_INTERVAL

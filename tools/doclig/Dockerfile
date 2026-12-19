@@ -18,7 +18,7 @@ RUN set -x && \
     APT_HTTP="nginx nginx-extras" && \
     APT_PHP="php-curl php-fpm php-mbstring php-mysql" && \
     APT_SERVICES="sshfs nfs-common davfs2 cifs-utils git curlftpfs" && \
-    APT_TOOLS="iputils-ping curl rsync" && \
+    APT_TOOLS="iputils-ping curl rsync jq" && \
     APT_ETC="nano" && \
     apt-get install -y --no-install-recommends ${APT_SYSTEM} ${APT_HTTP} ${APT_PHP} ${APT_SERVICES} ${APT_TOOLS} ${APT_ETC} && \
     rm -f /var/www/html/index.nginx-debian.html ; rm -f /etc/nginx/mime.types && \

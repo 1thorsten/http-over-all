@@ -328,10 +328,7 @@ function connect_or_update_docker() {
     local CACHE_ACTIVE="$(var_exp "DOCKER_${COUNT}_CACHE" "false")"
     local STOP_ON_ERROR="$(var_exp "DOCKER_${COUNT}_STOP_ON_ERROR" "false")"
 
-    local REPO_PATH="${DATA}/docker/${COUNT}"
-    local REPO_DIR="$(echo "${REPO_URL}" | awk -F '/' '{print $NF}' | cut -d '.' -f 1)"
-
-    local DOCKER_MOUNT="${REPO_PATH}/${REPO_DIR}"
+    local DOCKER_MOUNT="${DATA}/docker/${COUNT}"
 
     echo
     echo "$(date +'%T'): docker ($TYPE): ${RESOURCE_NAME} (${IMAGE}:${TAG}) | ${DOCKER_MOUNT}"
@@ -346,91 +343,62 @@ function connect_or_update_docker() {
       chown "www-data:www-data" "${DOCKER_MOUNT}"
     fi
 
-    local IMAGE_STATUS="NEW"
-    local DIGEST
-    local REAL_DIGEST_PATH="$DOCKER_MOUNT"
-    local MODIFIED_FILES="0"
-
     if [ "$USER" = "nil" ]; then USER=""; fi
     if [ "$PASS" = "nil" ]; then PASS=""; fi
+    local pull_output
     if ! pull_output=$(doclig -action pull -image "${IMAGE}:${TAG}" -user="${USER}" -password="${PASS}" 2>&1); then
       echo "doclig -action pull -image ${IMAGE}:${TAG} -user=${USER} -password=obfuscated"
       echo "ERR (pull): ${pull_output}"
+    fi
 
-      # check if the image exists at all, if not then ignore resource
-      if ! CHECK_IMAGE=$(doclig -action check-image -image "${IMAGE}:${TAG}" 2>&1); then
-        echo "doclig -action check-image -image ${IMAGE}:${TAG}"
-        echo "ERR (check-image): No such image: ${IMAGE}:${TAG}"
-        echo "ignore ${RESOURCE_NAME}"
-        if [ "$STOP_ON_ERROR" = "true" ]; then
-         echo "!!! STOP_ON_ERROR !!! -> $RESOURCE_NAME is not accessible"
-         return 1
-        fi
+    local version_json image_id
+    if ! version_json=$(doclig -action check-image -out-fmt json -image "${IMAGE}:${TAG}") ||
+        ! image_id=$(jq -er '.image_id | select(test("^sha256:[0-9a-f]{64}$"))' <<< "$version_json"); then
+      echo "ERR (check-image): could not inspect ${IMAGE}:${TAG}"
+      if [ "$STOP_ON_ERROR" = "true" ]; then return 1; fi
+      continue
+    fi
+
+    # A single exported top-level directory may itself be a bind mount.
+    local src_dirs version_subdir=""
+    src_dirs=$(var_exp "DOCKER_${COUNT}_SRC_DIRS" "./")
+    src_dirs="${src_dirs#./}"
+    if [[ "$src_dirs" =~ ^/?([a-zA-Z0-9_-][a-zA-Z0-9._-]*)/?$ ]]; then
+      version_subdir="${BASH_REMATCH[1]}"
+    fi
+
+    local replace_content=false
+    if ! jq -e --arg id "$image_id" '.type == "docker" and .image_id == $id' "$DOCKER_MOUNT/version.json" >/dev/null 2>&1; then
+      replace_content=true
+    fi
+
+    local sync_required="$replace_content"
+    if [ -n "$version_subdir" ] && [ -d "$DOCKER_MOUNT/$version_subdir" ] &&
+        ! jq -e --arg id "$image_id" '.type == "docker" and .image_id == $id' \
+            "$DOCKER_MOUNT/$version_subdir/version.json" >/dev/null 2>&1; then
+      sync_required=true
+    fi
+
+    if [ "$sync_required" = "true" ] || [ "$SYNC_ALWAYS" = "true" ]; then
+      if ! sync_files_from_docker_container "$replace_content" "$COUNT" "$DOCKER_MOUNT" "$RESOURCE_NAME" \
+          "$image_id" "$version_json" "$version_subdir"; then
+        echo "ERR: failed to synchronize $RESOURCE_NAME"
+        if [ "$STOP_ON_ERROR" = "true" ]; then return 1; fi
         continue
-      else
-        DIGEST=$(echo "$CHECK_IMAGE" | grep Digest | awk -F 'sha256:' '{print $2}')
-        if [ -d "${DIGEST_PATH%/}/" ]; then REAL_DIGEST_PATH="$DIGEST_PATH"; fi
-        # could not pull, but image exists
-        if [ ! -e "${REAL_DIGEST_PATH%/}/.${DIGEST}.digest" ]; then
-          echo "image changed, declare it to NEW (digest: $DIGEST)"
-          IMAGE_STATUS="NEW"
-        else
-          echo "image has not changed, go with that old one."
-          IMAGE_STATUS="OLD"
+      fi
+
+      local digest
+      digest=$(jq -r '.repo_digest // .image_id | split(":") | last' <<< "$version_json")
+      if [[ "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+        printf '%s\n' "${IMAGE}:${TAG}" > "$DOCKER_MOUNT/.$digest.digest"
+        if [ -d "$DIGEST_PATH" ] && [ "$DIGEST_PATH" != "$DOCKER_MOUNT" ]; then
+          printf '%s\n' "${IMAGE}:${TAG}" > "${DIGEST_PATH%/}/.$digest.digest"
         fi
       fi
-    elif [[ "${pull_output}" == *"Status: Image is up to date"* ]]; then
-      DIGEST=$(doclig -action check-image -image "${IMAGE}:${TAG}" 2>&1 | grep Digest | awk -F 'sha256:' '{print $2}')
-      if [ -d "${DIGEST_PATH%/}/" ]; then REAL_DIGEST_PATH="$DIGEST_PATH"; fi
-      if [ "${TYPE}" != "connect" ] && [ ! -e "${REAL_DIGEST_PATH%/}/.${DIGEST}.digest" ]; then
-        echo "recognize usage of known but unused image, declare it to NEW (digest: $DIGEST)"
-        IMAGE_STATUS="NEW"
-      else
-        IMAGE_STATUS="OLD"
-      fi
+      if [ "$replace_content" = "true" ]; then doclig -action prune > /dev/null; fi
     fi
 
-    if [ "$IMAGE_STATUS" = "NEW" ] || [ "${TYPE}" = "connect" ] || [ "$SYNC_ALWAYS" = "true" ]; then
-      # for better update detecting get the digest for the image
-      if [ -z "$DIGEST" ]; then
-        DIGEST=$(doclig -action check-image -image "${IMAGE}:${TAG}" 2>&1 | grep Digest | awk -F 'sha256:' '{print $2}');
-        if [ -d "${DIGEST_PATH%/}/" ]; then REAL_DIGEST_PATH="$DIGEST_PATH"; fi
-      fi
-      echo "digest: $DIGEST"
-
-      # check if the source of the remote mount has changed
-      local content_has_changed=true
-      local remove_old_content=false
-      if [ "${TYPE}" = "connect" ]; then
-        if [ ! -e "${REAL_DIGEST_PATH%/}/.${DIGEST}.digest" ]; then
-          echo "image content has changed -> remove old content from ${DOCKER_MOUNT}"
-          remove_old_content=true
-        else
-          content_has_changed=false
-          echo "image content has not changed (DIGEST_PATH: ${REAL_DIGEST_PATH%/})"
-        fi
-      fi
-
-      rm -f "${DOCKER_MOUNT%/}/*.digest"
-      if [ -d "${DIGEST_PATH%/}/" ]; then rm -f "${DIGEST_PATH%/}/*.digest"; fi
-
-      if [ "$content_has_changed" = true ]; then
-        # remove dangling images (one backup should be fine)
-        doclig -action prune > /dev/null
-        sync_files_from_docker_container "$remove_old_content" "$COUNT" "$DOCKER_MOUNT" "$RESOURCE_NAME"
-      elif [ "$SYNC_ALWAYS" = "true" ]; then
-        sync_files_from_docker_container "$remove_old_content" "$COUNT" "$DOCKER_MOUNT" "$RESOURCE_NAME"
-      fi
-
-      echo "${IMAGE}:${TAG}" > "${DOCKER_MOUNT%/}/.${DIGEST}.digest"
-      if [ -d "${DIGEST_PATH%/}/" ]; then
-        echo "${IMAGE}:${TAG}" > "${DIGEST_PATH%/}/.${DIGEST}.digest"
-      fi
-      unset DIGEST
-    fi
-
-    # update -> call from periodic_jobs
-    if [ "${TYPE}" != "update" ] || [ "$MODIFIED_FILES" != "0" ]; then
+    if [ "$TYPE" != "update" ]; then
       initial_create_symlinks_for_resources "${RESOURCE_NAME}" "DOCKER_${COUNT}" "${DOCKER_MOUNT}" "${HTTP_ACTIVE}" "${DAV_ACTIVE}" "${CACHE_ACTIVE}"
     fi
   done
@@ -551,14 +519,20 @@ function connect_or_update_git_repos() {
       # branch handling
       local git_branch="${REPO_BRANCH}"
 
+      local git_worktree_ready=true
       if ${ACCESSIBLE}; then
-        local git_checkout=$(git -C "${GIT_MOUNT}" checkout "${git_branch}" -f 2>&1)
+        local git_checkout
+        if ! git_checkout=$(git -C "${GIT_MOUNT}" checkout "${git_branch}" -f 2>&1); then
+          git_worktree_ready=false
+        fi
         if [[ "${git_checkout}" != *"Already on"* ]]; then
           echo "${git_checkout}";
         fi
 
-        git -C "${GIT_MOUNT}" clean -df
-        git -C "${GIT_MOUNT}" reset --hard >/dev/null
+        if ! git -C "${GIT_MOUNT}" clean -df -e /version.json ||
+            ! git -C "${GIT_MOUNT}" reset --hard >/dev/null; then
+          git_worktree_ready=false
+        fi
       fi
 
       BLOCK_ACCESS=false
@@ -605,8 +579,16 @@ function connect_or_update_git_repos() {
       fi
       if ${ACCESSIBLE}; then
         # all works well / show subject of last commit
-        local git_log=$(git -C "${GIT_MOUNT}" log -1 --pretty=format:'%s (%ar, %an)')
-        echo "last_commit_log: ${git_log}"
+        local commit_id git_log version_log
+        if commit_id=$(git -C "${GIT_MOUNT}" rev-parse --verify HEAD) &&
+            git_log=$(git -C "${GIT_MOUNT}" log -1 --pretty=format:'%s (%ar, %an)%n%s (%an)' "$commit_id"); then
+          version_log="${git_log#*$'\n'}"
+          echo "last_commit_log: ${git_log%%$'\n'*}"
+          if [ "$git_worktree_ready" = "true" ] &&
+              ! publish_git_resource_version "$GIT_MOUNT" "$commit_id" "$version_log"; then
+            echo "ERR: could not publish version.json for $RESOURCE_NAME"
+          fi
+        fi
 
         # set file times
         if pushd "$GIT_MOUNT" > /dev/null ; then

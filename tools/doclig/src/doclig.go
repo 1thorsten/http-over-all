@@ -15,9 +15,12 @@ var version string
 func main() {
 	version = strings.TrimSuffix(version, "\n")
 	version = strings.TrimSuffix(version, "\r") // windows
-	fmt.Printf("doclig version: %s (%s)\n", version, runtime.Version())
-
 	args := HandleArgs()
+	if *args.Action == "check-image" && *args.OutFormat == "json" {
+		exitOnError(action.CheckImage(args.Image, true))
+		return
+	}
+	fmt.Printf("doclig version: %s (%s)\n", version, runtime.Version())
 
 	if *args.Action == "pull" {
 		action.PullImage(args.Image, args.User, args.Password)
@@ -25,7 +28,7 @@ func main() {
 		// action.CopyContents(args.Image, args.SourcePaths, args.DestinationPath, args.OutFormat)
 		exitOnError(action.CopyContents(args.Image, args.SourcePaths, args.DestinationPath, args.OutFormat))
 	} else if *args.Action == "check-image" {
-		action.CheckImage(args.Image)
+		exitOnError(action.CheckImage(args.Image, false))
 	} else if *args.Action == "ls" {
 		exitOnError(action.ListFiles(args.Image, args.Dir, args.Depth))
 	} else if *args.Action == "prune" {

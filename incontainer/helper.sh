@@ -49,6 +49,9 @@ function add_if_missing_to_protocols() {
 
 function initialize() {
   echo "initialize"
+  local process_count=8
+  local idle_timeout=10s
+  local memory_limit=128M
 
   if [ -d "/local-data" ]; then
     echo "chown www-data:www-data /local-data"
@@ -111,24 +114,22 @@ function initialize() {
   cp "/scripts/nginx-config/php/fpm/pool.d/www${PHP_VERSION}.conf" "${PHP_ETC}/fpm/pool.d/www.conf"
 
   if [ "$TINY_INSTANCE" = "true" ]; then
+    idle_timeout=5s
+    memory_limit=32M
     if [ -z "$CONNECTED_URLS" ]; then
-      PROCESS_COUNT=2
-      echo "configure for tiny instance (w/o CONNECTED_URLS) -> $PROCESS_COUNT processes (pm.max_children, worker_processes)"
+      process_count=2
     else
-      PROCESS_COUNT=3
-      echo "configure for tiny instance (with CONNECTED_URLS) -> $PROCESS_COUNT processes (pm.max_children, worker_processes)"
+      process_count=3
     fi
-    # fpm
-    sed -i "s|^pm =.*$|pm = static|g" "${PHP_ETC}/fpm/pool.d/www.conf"
-    # for pm = static
-    sed -i "s|^pm.max_children.*$|pm.max_children = ${PROCESS_COUNT}|g" "${PHP_ETC}/fpm/pool.d/www.conf"
+    echo "configure for tiny instance -> $process_count nginx workers"
     # php
     sed -i "s|^output_buffering.*$|output_buffering = Off|g" "${PHP_ETC}/fpm/php.ini"
-    sed -i "s|^memory_limit.*$|memory_limit = 32M|g" "${PHP_ETC}/fpm/php.ini"
     # nginx.conf
-    sed -i "s|worker_processes.*$|worker_processes ${PROCESS_COUNT};|g" "/etc/nginx/nginx.conf"
+    sed -i "s|worker_processes.*$|worker_processes ${process_count};|g" "/etc/nginx/nginx.conf"
     sed -i "s|worker_connections.*$|worker_connections 25;|g" "/etc/nginx/nginx.conf"
   fi
+
+  configure_php_fpm "$process_count" "$idle_timeout" "$memory_limit" || return 1
 
   # cat /etc/php/x.x/fpm/pool.d/www.conf | grep "^pm"
   echo "sed -i \"s|__PHP_SOCK__|${PHP_SOCK}|g\" ${PHP_ETC}/fpm/pool.d/www.conf"
@@ -182,6 +183,53 @@ function initialize() {
     echo "use_locks 0"
   } >>/etc/davfs2/davfs2.conf
 
+}
+
+function configure_php_fpm() {
+  local mode="${PHP_FPM_PM:-ondemand}"
+  local max_children="${PHP_FPM_MAX_CHILDREN:-$1}"
+  local idle_timeout="${PHP_FPM_PROCESS_IDLE_TIMEOUT:-$2}"
+  local memory_limit="${PHP_FPM_MEMORY_LIMIT:-$3}"
+  local max_requests="${PHP_FPM_MAX_REQUESTS:-250}"
+  local pool_config="${PHP_ETC}/fpm/pool.d/www.conf"
+
+  if [[ ! $mode =~ ^(ondemand|dynamic|static)$ ]]; then
+    echo "PHP_FPM_PM must be ondemand, dynamic or static" >&2
+    return 1
+  fi
+  if [[ ! $max_children =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "PHP_FPM_MAX_CHILDREN must be a positive integer (up to 9 digits)" >&2
+    return 1
+  fi
+  if [[ ! $idle_timeout =~ ^[1-9][0-9]{0,8}[smhd]?$ ]]; then
+    echo "PHP_FPM_PROCESS_IDLE_TIMEOUT must be a positive duration such as 10s or 1m" >&2
+    return 1
+  fi
+  if [[ ! $max_requests =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+    echo "PHP_FPM_MAX_REQUESTS must be a non-negative integer (up to 9 digits)" >&2
+    return 1
+  fi
+  if [[ ! $memory_limit =~ ^(-1|[1-9][0-9]*[KkMmGg]?)$ ]]; then
+    echo "PHP_FPM_MEMORY_LIMIT must be -1 or a positive size such as 128M" >&2
+    return 1
+  fi
+
+  sed -i \
+    -e "s|^pm =.*$|pm = $mode|" \
+    -e "s|^pm\.max_children =.*$|pm.max_children = $max_children|" \
+    -e "s|^;\{0,1\}pm\.process_idle_timeout =.*$|pm.process_idle_timeout = $idle_timeout|" \
+    -e "s|^;\{0,1\}pm\.max_requests =.*$|pm.max_requests = $max_requests|" \
+    "$pool_config" || return 1
+
+  if [[ $mode == dynamic && $max_children -lt 3 ]]; then
+    # Keep the template's start and spare worker counts within the pool limit.
+    sed -i "s|^pm\.max_spare_servers =.*$|pm.max_spare_servers = $max_children|" "$pool_config" || return 1
+    if [[ $max_children == 1 ]]; then
+      sed -i "s|^pm\.start_servers =.*$|pm.start_servers = 1|" "$pool_config" || return 1
+    fi
+  fi
+
+  sed -i "s|^memory_limit =.*$|memory_limit = $memory_limit|" "${PHP_ETC}/fpm/php.ini"
 }
 
 function configure_nginx_proxy() {
@@ -770,70 +818,143 @@ function socket_permission() {
   return 1
 }
 
-function sync_files_from_docker_container() {
-    local remove_old_content="$1"
-    local COUNT="$2"
-    local DOCKER_MOUNT="$3"
-    local RESOURCE_NAME="$4"
+function resource_version_path_available() {
+    local version_file="$1"
+    local resource_type="$2"
+    local id_field="$3"
 
-    local IMAGE="$(var_exp "DOCKER_${COUNT}_IMAGE")"
-    local TAG="$(var_exp "DOCKER_${COUNT}_TAG" "latest")"
+    if [ ! -e "$version_file" ] && [ ! -L "$version_file" ]; then
+        return 0
+    fi
+    if [ ! -L "$version_file" ] && [ -f "$version_file" ] &&
+        jq -e --arg type "$resource_type" --arg field "$id_field" \
+            '.type == $type and (.[$field] | type == "string")' "$version_file" >/dev/null 2>&1; then
+        return 0
+    fi
+    echo "ERR: $version_file already exists and is not resource version metadata" >&2
+    return 1
+}
+
+function publish_resource_version() {
+    local version_file="$1"
+    local version_json="$2"
+    local tmp_file
+
+    if cmp -s "$version_file" - <<< "$version_json"; then
+        return 0
+    fi
+    tmp_file=$(mktemp "${version_file}.tmp.XXXXXXXX") || return 1
+    if printf '%s\n' "$version_json" > "$tmp_file" &&
+        chmod 0644 "$tmp_file" && mv -fT -- "$tmp_file" "$version_file"; then
+        return 0
+    fi
+    rm -f -- "$tmp_file"
+    return 1
+}
+
+function publish_git_resource_version() {
+    local mount="$1"
+    local version_file="${mount%/}/version.json"
+    local commit_id="$2"
+    local commit_log="$3"
+    local committed_at version_json
+
+    if git -C "$mount" ls-files --error-unmatch -- version.json >/dev/null 2>&1; then
+        echo "ERR: $version_file is tracked by Git and will be kept as source content" >&2
+        return 1
+    fi
+    resource_version_path_available "$version_file" git commit_id || return 1
+    if jq -e --arg id "$commit_id" --arg log "$commit_log" \
+        '.commit_id == $id and .last_commit_log == $log' "$version_file" >/dev/null 2>&1; then
+        return 0
+    fi
+    committed_at=$(git -C "$mount" log -1 --format=%cI "$commit_id") || return 1
+    version_json=$(jq -n --arg id "$commit_id" --arg log "$commit_log" --arg date "$committed_at" \
+        '{type: "git", commit_id: $id, last_commit_log: $log, committed_at: $date}') || return 1
+    publish_resource_version "$version_file" "$version_json"
+}
+
+function sync_files_from_docker_container() (
+    local replace_content="$1"
+    local COUNT="$2"
+    local DOCKER_MOUNT="${3%/}"
+    local RESOURCE_NAME="$4"
+    local image_id="$5"
+    local version_json="$6"
+    local version_subdir="$7"
     local SRC_DIRS="$(var_exp "DOCKER_${COUNT}_SRC_DIRS" "./")"
     local EXCLUDES="$(var_exp "DOCKER_${COUNT}_EXCL")"
 
-    # copying files from container
-    local tmp_dir=$(mktemp -d -t docker-copy-XXXXXXXXXXXX)
-    # handle excludes
-    local tmp_exclude_file=$(mktemp /tmp/docker-copy-excludes.XXXXXX)
-    local exclude_list="--exclude-from=$tmp_exclude_file"
-    if [ "$EXCLUDES" != "nil" ]; then
-      echo "path excludes: $EXCLUDES (after copying data from container -> via rsync)"
-      for excl in ${EXCLUDES//,/ }; do
-        echo "- $excl" >> "$tmp_exclude_file"
-      done
-    fi
-    # extract the data
-    if doclig -action copy -image "${IMAGE}:${TAG}" -srcPaths="$SRC_DIRS" -dst="$tmp_dir" > /dev/null; then
-      # align creation date of the syncing directories
-      local ORIGTS=$(stat -c "%Y" "${DOCKER_MOUNT}")
-      touch -d "@$ORIGTS" "${tmp_dir}"/
+    local tmp_dir
+    tmp_dir=$(mktemp -d -t docker-copy-XXXXXXXXXXXX) || return 1
+    trap 'rm -rf -- "$tmp_dir"' EXIT
+    mkdir "$tmp_dir/content" || return 1
 
-      # shellcheck disable=SC2086
-      local files_changed=$(rsync --dry-run -rtu --info=name --ignore-errors $exclude_list "${tmp_dir}"/ "${DOCKER_MOUNT}" | grep -cv '/$')
-      # shellcheck disable=SC2086
-      if [ "$remove_old_content" != true ] && [ "$files_changed" = "0" ]; then
-        echo "INFO (rsync): no files changed"
-      else
-        if [ "$remove_old_content" = true ]; then
-          echo rm -rf "${DOCKER_MOUNT%/}/{.,}*"
-          if ! rm -rf "${DOCKER_MOUNT%/}"/{.,}* ;then
-            echo rm -rf "${DOCKER_MOUNT%/}/$RESOURCE_NAME/{.,}*"
-            rm -rf "${DOCKER_MOUNT%/}""$RESOURCE_NAME"/{.,}*
-          fi
-        elif [ "$files_changed" != "0" ]; then
-          echo "changed files: $files_changed"
-          rsync -rtu --dry-run --info=name --ignore-errors $exclude_list "${tmp_dir}"/ "${DOCKER_MOUNT}" | grep -v '/$'
-        fi
-        echo "start rsync at $(date +'%T')"
-        rsync_with_logging "$RESOURCE_NAME" "${tmp_dir}"/ "${DOCKER_MOUNT}" $exclude_list
-      fi
+    local source="$tmp_dir/content"
+    doclig -action copy -image "$image_id" -srcPaths="$SRC_DIRS" -dst="$source" > /dev/null || return 1
+
+    if [ -L "$source/version.json" ] || [ -e "$source/version.json" ]; then
+        echo "ERR: $RESOURCE_NAME contains a reserved version.json in the image" >&2
+        return 1
     fi
-    if [ "$tmp_exclude_file" != "" ]; then rm -f "$tmp_exclude_file"; fi
-    rm -rf "$tmp_dir"
-}
+    resource_version_path_available "$DOCKER_MOUNT/version.json" docker image_id || return 1
+
+    local -a filters=(--exclude=/version.json)
+    if [ -n "$version_subdir" ] && [ -d "$source/$version_subdir" ] && [ ! -L "$source/$version_subdir" ]; then
+        if [ -L "$source/$version_subdir/version.json" ] || [ -e "$source/$version_subdir/version.json" ]; then
+            echo "ERR: $RESOURCE_NAME contains a reserved $version_subdir/version.json in the image" >&2
+            return 1
+        fi
+        if [ -L "$DOCKER_MOUNT/$version_subdir" ]; then
+            echo "ERR: $DOCKER_MOUNT/$version_subdir is a symbolic link" >&2
+            return 1
+        fi
+        resource_version_path_available "$DOCKER_MOUNT/$version_subdir/version.json" docker image_id || return 1
+        filters+=("--exclude=/$version_subdir/version.json")
+    else
+        version_subdir=""
+    fi
+
+    if [ "$EXCLUDES" != "nil" ]; then
+        local excl
+        for excl in ${EXCLUDES//,/ }; do
+            filters+=("--exclude=$excl")
+        done
+    fi
+    if [ "$replace_content" = "true" ]; then
+        filters+=(--ignore-times)
+    else
+        filters+=(--update)
+    fi
+
+    local original_timestamp
+    original_timestamp=$(stat -c "%Y" "$DOCKER_MOUNT") || return 1
+    touch -d "@$original_timestamp" "$source" || return 1
+    rsync_with_logging "$RESOURCE_NAME" "$source/" "$DOCKER_MOUNT" "${filters[@]}" || return 1
+
+    if [ -n "$version_subdir" ] && [ -d "$DOCKER_MOUNT/$version_subdir" ]; then
+        publish_resource_version "$DOCKER_MOUNT/$version_subdir/version.json" "$version_json" || return 1
+    fi
+    publish_resource_version "$DOCKER_MOUNT/version.json" "$version_json"
+)
 
 rsync_with_logging() {
     local project_name=$1
     local source_dir=$2
     local target_dir=$3
-    local exclude_list=$4
+    shift 3
     local output_file="/tmp/rsync_${project_name}.out"
 
     # Temporary file to store the current rsync output
-    local temp_output=$(mktemp)
+    local temp_output
+    temp_output=$(mktemp) || return 1
 
     # Run rsync command and save the output in the temporary file
-    rsync -rtu --links --delete --ignore-errors --stats --human-readable "$exclude_list" "$source_dir" "$target_dir" > "$temp_output"
+    if ! rsync -rt --perms --links --delete --stats --human-readable "$@" "$source_dir" "$target_dir" > "$temp_output"; then
+        cat "$temp_output"
+        rm -f "$temp_output"
+        return 1
+    fi
 
     # Check if the output file exists
     if [[ ! -f "$output_file" ]]; then

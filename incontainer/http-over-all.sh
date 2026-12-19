@@ -28,7 +28,7 @@ echo "-- ENV --"
 
 mkdir -p "${DATA}"
 
-initialize
+initialize || exit 1
 
 clean_up
 
